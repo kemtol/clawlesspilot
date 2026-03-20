@@ -9,7 +9,7 @@ No tmux, no polling, no ANSI parsing.
 Handles:
   - Text messages → agent.ask()
   - Photo/document → save + ask Copilot about the file
-  - Commands: /start, /status, /clear, /model, /mem, /remember, /run
+    - Commands: /start, /status, /clear, /compact, /model, /mem, /remember, /run
 """
 
 import asyncio
@@ -71,6 +71,7 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         "Commands:\n"
         "  /status   — Copilot CLI health\n"
         "  /clear    — reset conversation context\n"
+        "  /compact  — paksa compact history session\n"
         "  /model    — switch model (persistent)\n"
         "  /mem      — print instructions file\n"
         "  /remember — add to instructions file\n"
@@ -112,6 +113,28 @@ async def cmd_clear(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         f"\u2705 Session <b>{html.escape(agent.session_id)}</b> context cleared.",
         parse_mode=ParseMode.HTML,
     )
+
+
+async def cmd_compact(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """/compact — force manual compaction for current session."""
+    if not _authorized(update):
+        return
+
+    sent = await update.message.reply_text("\u23f3 Compacting history…")
+    summary = await agent.force_compact()
+    if summary:
+        preview = html.escape(summary[:900])
+        await sent.edit_text(
+            "\u2705 Compaction selesai.\n\n"
+            f"<b>Summary:</b>\n<pre>{preview}</pre>",
+            parse_mode=ParseMode.HTML,
+        )
+    else:
+        await sent.edit_text(
+            "\u2139\ufe0f Belum ada turn lama yang bisa di-compact. "
+            "Lanjut chat dulu lalu /compact lagi.",
+            parse_mode=ParseMode.HTML,
+        )
 
 
 async def cmd_session(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -479,6 +502,7 @@ def run():
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("session", cmd_session))
     app.add_handler(CommandHandler("clear", cmd_clear))
+    app.add_handler(CommandHandler("compact", cmd_compact))
     app.add_handler(CommandHandler("persona", cmd_persona))
     app.add_handler(CommandHandler("model", cmd_model))
     app.add_handler(CommandHandler("mem", cmd_mem))

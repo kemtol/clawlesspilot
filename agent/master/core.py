@@ -55,6 +55,10 @@ class CopilotAgent:
 
     def _session_file(self) -> Path:
         """Return path for current session's context file."""
+        return SESSIONS_DIR / f"{self._session_id}.md"
+
+    def _legacy_session_file(self) -> Path:
+        """Return legacy JSON session path for migration compatibility."""
         return SESSIONS_DIR / f"{self._session_id}.json"
 
     @property
@@ -73,9 +77,9 @@ class CopilotAgent:
     def list_sessions(self) -> list[str]:
         """Return all session IDs."""
         SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
-        return sorted(
-            p.stem for p in SESSIONS_DIR.glob("*.json")
-        )
+        names = {p.stem for p in SESSIONS_DIR.glob("*.md")}
+        names.update(p.stem for p in SESSIONS_DIR.glob("*.json"))
+        return sorted(names)
 
     def new_session(self, session_id: str | None = None) -> str:
         """Create a new session and switch to it."""
@@ -86,86 +90,152 @@ class CopilotAgent:
         self.switch_session(session_id)
         return session_id
 
-    # ── Context persistence (prose format) ───────────────────────────
+    # ── Context persistence (plaintext 3-block format) ────────────────
     #
-    # Session file format (sessions/<id>.json):
-    # {
-    #   "persona": "...",
-    #   "summary": "compacted memory from older turns",
-    #   "turns": [
-    #     "User: hello",
-    #     "Assistant: hi there",
-    #     ...
-    #   ]
-    # }
-    # No timestamps, no metadata — pure prose lines.
+    # Session file format (sessions/<id>.md):
+    # persona=<persona prose>
+    # ---
+    # summary=<summary prose>
+    # ---
+    # u:pertanyaan;a:jawaban;u:pertanyaan;a:jawaban
+    #
+    # File extension is .md for clarity; .json is still read for migration.
 
     def _load_context(self) -> None:
-        """Load persona + summary + turns from session file."""
+        """Load persona + summary + turns from session file.
+
+        Supports both new plaintext format and legacy JSON for migration.
+        """
         f = self._session_file()
-        if f.exists():
+        legacy = self._legacy_session_file()
+        self._turns = ""
+        self._persona = ""
+        self._summary = ""
+
+        # Prefer .md. If missing but .json exists, load legacy then migrate.
+        if not f.exists() and legacy.exists():
+            f = legacy
+
+        if not f.exists():
+            self._turn_count = 0
+            return
+
+        raw_text = f.read_text(encoding="utf-8").strip()
+        if not raw_text:
+            self._turn_count = 0
+            return
+
+        # Legacy JSON migration path
+        if raw_text.startswith("{") or raw_text.startswith("["):
             try:
-                data = json.loads(f.read_text())
-                # Legacy format: list of {role, content, ts} dicts
+                data = json.loads(raw_text)
                 if isinstance(data, list):
-                    self._context = self._migrate_legacy(data)
-                    self._persona = ""
-                    self._summary = ""
-                else:
-                    raw = data.get("turns", [])
-                    # Handle legacy dict-turns inside new wrapper
-                    if raw and isinstance(raw[0], dict):
-                        self._context = self._migrate_legacy(raw)
-                    else:
-                        self._context = raw  # already prose strings
-                    self._persona = data.get("persona", "")
-                    self._summary = data.get("summary", "")
+                    lines = self._migrate_legacy(data)
+                    self._turns = ";".join(lines)
+                elif isinstance(data, dict):
+                    self._persona = str(data.get("persona", "") or "")
+                    self._summary = str(data.get("summary", "") or "")
+                    turns = data.get("turns", "")
+                    if isinstance(turns, list):
+                        if turns and isinstance(turns[0], dict):
+                            self._turns = ";".join(self._migrate_legacy(turns))
+                        else:
+                            self._turns = ";".join(
+                                str(x).strip() for x in turns if str(x).strip()
+                            )
+                    elif isinstance(turns, str):
+                        # Accept old newline style and normalize to semicolons.
+                        self._turns = ";".join(
+                            line.strip() for line in turns.splitlines() if line.strip()
+                        )
+                self._save_context()
+                if f == legacy:
+                    try:
+                        legacy.unlink()
+                    except OSError:
+                        pass
             except Exception:
-                self._context = []
-                self._persona = ""
-                self._summary = ""
+                log.warning("Failed to parse session JSON, resetting: %s", f)
+            self._turn_count = 0
+            return
+
+        # New plaintext format
+        parts = raw_text.split("\n---\n", maxsplit=2)
+        if len(parts) != 3:
+            # Fallback for malformed plaintext: preserve as turns only.
+            self._turns = raw_text
+            self._turn_count = 0
+            return
+
+        persona_block, summary_block, turns_block = parts
+        if persona_block.startswith("persona="):
+            self._persona = persona_block[len("persona="):].strip()
         else:
-            self._context = []
-            self._persona = ""
-            self._summary = ""
+            self._persona = persona_block.strip()
+
+        if summary_block.startswith("summary="):
+            self._summary = summary_block[len("summary="):].strip()
+        else:
+            self._summary = summary_block.strip()
+
+        self._turns = turns_block.strip()
         self._turn_count = 0
 
     @staticmethod
     def _migrate_legacy(entries: list[dict]) -> list[str]:
-        """Convert old [{role,content,ts}] to prose ['User: ...', 'Assistant: ...']."""
+        """Convert old [{role,content,ts}] to compact prose ['u: ...', 'a: ...']."""
         lines = []
         for e in entries:
             if isinstance(e, str):
-                lines.append(e)
+                s = e.strip()
+                if s:
+                    lines.append(s)
                 continue
-            role = "User" if e.get("role") == "user" else "Assistant"
-            lines.append(f"{role}: {e.get('content', '')}")
+            role = "u" if e.get("role") == "user" else "a"
+            content = str(e.get("content", "")).replace("\n", " / ").replace(";", ",").strip()
+            lines.append(f"{role}: {content}")
         return lines
 
+    def _turn_lines(self) -> list[str]:
+        """Return compact turn entries from semicolon-separated turns string."""
+        if not self._turns.strip():
+            return []
+        return [part.strip() for part in self._turns.split(";") if part.strip()]
+
+    def _turn_count_total(self) -> int:
+        """Count user turns from compact entries."""
+        return sum(1 for line in self._turn_lines() if line.startswith("u:"))
+
     def _save_context(self) -> None:
-        """Persist session as lean JSON — prose turns, no timestamps."""
+        """Persist session in plaintext 3-block format."""
         SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
         self._session_file().write_text(
-            json.dumps(
-                {
-                    "persona": self._persona,
-                    "summary": self._summary,
-                    "turns": self._context,
-                },
-                indent=2,
-                ensure_ascii=False,
+            "\n---\n".join(
+                [
+                    f"persona={self._persona.strip()}",
+                    f"summary={self._summary.strip()}",
+                    self._turns.strip(),
+                ]
             )
+            + "\n",
+            encoding="utf-8",
         )
 
     def add_turn(self, user_msg: str, assistant_msg: str) -> None:
-        """Record a conversation exchange as prose lines."""
-        self._context.append(f"User: {user_msg}")
-        self._context.append(f"Assistant: {assistant_msg[:2000]}")
+        """Record a conversation exchange as semicolon-separated compact entries."""
+        clean_user = user_msg.replace("\n", " / ").replace(";", ",").strip()
+        clean_assistant = assistant_msg[:2000].replace("\n", " / ").replace(";", ",").strip()
+
+        lines = self._turn_lines()
+        lines.extend([f"u: {clean_user}", f"a: {clean_assistant}"])
+
         self._turn_count += 1
-        # Hard cap: never exceed MAX_CONTEXT_TURNS (pair = 2 lines)
-        max_lines = MAX_CONTEXT_TURNS * 2
-        if len(self._context) > max_lines:
-            self._context = self._context[-max_lines:]
+        # Hard cap: never exceed MAX_CONTEXT_TURNS (pair = 2 entries)
+        max_entries = MAX_CONTEXT_TURNS * 2
+        if len(lines) > max_entries:
+            lines = lines[-max_entries:]
+
+        self._turns = ";".join(lines)
         self._save_context()
 
     @property
@@ -245,12 +315,18 @@ class CopilotAgent:
 
         # 3) Overwrite: summary = prose, keep recent turns
         self._summary = summary
-        self._turns = "\n".join(lines[-keep_count:])
+        self._turns = ";".join(lines[-keep_count:])
         self._turn_count = 0
         self._save_context()
         log.info("compact: done, summary=%d chars, kept=%d lines",
                  len(summary), keep_count)
         return summary
+
+    async def force_compact(self) -> str | None:
+        """Run compaction manually with lock to avoid concurrent writes."""
+        lock = self._get_lock()
+        async with lock:
+            return await self.compact()
 
     def get_summary(self) -> str:
         """Return current compacted summary."""
@@ -296,7 +372,7 @@ class CopilotAgent:
             parts += ["[Conversation summary (compacted):]", self._summary, ""]
 
         if self._turns:
-            parts += ["[Recent conversation:]", self._turns, ""]
+            parts += ["[Recent conversation:]", "\n".join(self._turn_lines()), ""]
             parts.append(f"[Current request:]\n{message}")
         else:
             if parts:
