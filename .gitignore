@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+
+# Env secrets
+.copilot.env
+
+# Runtime data
+agent/master/workspace/
+agent/master/sessions/
+agent/master/state.json
+sessions/archive/
+wizard/agents.db
+
+# OS
+.DS_Store
+Thumbs.db

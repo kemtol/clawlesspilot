@@ -1,0 +1,88 @@
+# Copilot Agent — Multi-Container Setup
+# =======================================
+# Layout:
+#   orchestrator — Telegram bot, routes messages to agent containers
+#   agent-*      — isolated agent containers (1 container = 1 agent)
+#
+# Usage:
+#   docker compose up -d
+#   docker compose exec agent-devops copilot auth login   # first time auth
+#   docker compose exec agent-trading copilot auth login  # first time auth
+#
+# Add a new agent:
+#   1. Copy the agent-devops block, rename it
+#   2. Create personas/<name>.md
+#   3. Add to AGENT_ENDPOINTS in orchestrator env
+#   4. docker compose up -d --no-deps <new-agent>
+
+services:
+
+  # ── Telegram bot (orchestrator) ──────────────────────────────────────────
+  orchestrator:
+    build:
+      context: .
+      dockerfile: agent/master/Dockerfile
+    restart: unless-stopped
+    env_file: .copilot.env
+    environment:
+      # Map session name → container endpoint
+      # Format: JSON dict, key = session id used in /session switch <name>
+      AGENT_ENDPOINTS: '{"devops":"http://agent-devops:8080","trading":"http://agent-trading:8080"}'
+      RELAY_PORT: "19191"
+    networks:
+      - agents
+    volumes:
+      - orchestrator-state:/app/agent/master
+      - ./agent/master/persona:/app/agent/master/persona:ro
+
+  # ── Agent: devops ────────────────────────────────────────────────────────
+  agent-devops:
+    build:
+      context: agent/addnew
+    restart: unless-stopped
+    environment:
+      AGENT_NAME: devops
+      AGENT_PORT: "8080"
+      PERSONA_FILE: /persona/instructions.md
+      HARD_TIMEOUT: "120"
+      MAX_CONTEXT_TURNS: "10"
+      # COPILOT_MODEL: gpt-4o   # override model if needed
+    volumes:
+      - ./personas/devops.md:/persona/instructions.md:ro
+      - agent-devops-data:/data
+      - agent-devops-copilot:/root/.copilot
+    networks:
+      - agents
+    ports:
+      - "18001:8080"   # expose for direct debugging; remove in prod
+
+  # ── Agent: trading ───────────────────────────────────────────────────────
+  agent-trading:
+    build:
+      context: agent/addnew
+    restart: unless-stopped
+    environment:
+      AGENT_NAME: trading
+      AGENT_PORT: "8080"
+      PERSONA_FILE: /persona/instructions.md
+      HARD_TIMEOUT: "120"
+      MAX_CONTEXT_TURNS: "10"
+    volumes:
+      - ./personas/trading.md:/persona/instructions.md:ro
+      - agent-trading-data:/data
+      - agent-trading-copilot:/root/.copilot
+    networks:
+      - agents
+    ports:
+      - "18002:8080"
+
+volumes:
+  orchestrator-state:
+  agent-devops-data:
+  agent-devops-copilot:
+  agent-trading-data:
+  agent-trading-copilot:
+
+networks:
+  agents:
+    driver: bridge
